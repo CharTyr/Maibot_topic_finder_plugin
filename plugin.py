@@ -6,8 +6,10 @@
 
 import asyncio
 import json
+import re
 import time
 import random
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -52,6 +54,32 @@ from src.manager.async_task_manager import AsyncTask, async_task_manager
 from src.chat.message_receive.chat_stream import get_chat_manager
 
 logger = get_logger("topic_finder_plugin")
+
+
+@dataclass
+class TopicMessage:
+    """生成的话题内容与关联链接"""
+    content: str
+    links: List[str] = field(default_factory=list)
+
+    def formatted(self, link_prefix: str = "🔗 ") -> str:
+        """将内容与链接格式化为可发送的文本"""
+        parts: List[str] = []
+        if self.content:
+            parts.append(self.content.strip())
+        for link in self.links:
+            link_text = link.strip()
+            if link_text:
+                parts.append(f"{link_prefix}{link_text}" if link_prefix else link_text)
+        return "\n".join(parts).strip()
+
+
+@dataclass
+class PreparedContent:
+    """用于生成话题的原始素材"""
+    text: str
+    rss_items: List[Dict[str, Any]] = field(default_factory=list)
+    web_items: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class RSSManager:
@@ -696,43 +724,83 @@ class TopicGenerator:
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config
-    
-    async def generate_topic(self, rss_items: List[Dict[str, Any]], web_info: List[Dict[str, Any]] = None, persona: Optional[str] = None) -> str:
-        """生成话题"""
+        
+    def _items_per_publish(self) -> int:
+        """读取配置中的单次推送条目限制。"""
+        value = self.config.get("rss", {}).get("items_per_publish", 2)
         try:
-            # 准备内容（RSS + 联网信息）
-            content = self._prepare_content(rss_items, web_info or [])
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 2
+        return max(1, value)
 
-            if not content:
-                return self._get_fallback_topic()
+    def _summary_length_limit(self) -> int:
+        """读取资讯摘要截断长度。"""
+        value = self.config.get("rss", {}).get("summary_length_chinese", 120)
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 120
+        return max(1, value)
+
+    def _trim_description(self, text: Optional[str]) -> str:
+        """根据配置将描述裁剪到指定长度。"""
+        if not text:
+            return ""
+        cleaned = str(text).strip()
+        limit = self._summary_length_limit()
+        if len(cleaned) <= limit:
+            return cleaned
+        return cleaned[:limit].rstrip() + "…"
+    
+    async def generate_topic(self, rss_items: List[Dict[str, Any]], web_info: List[Dict[str, Any]] = None, persona: Optional[str] = None) -> TopicMessage:
+        """生成话题并返回内容及关联链接"""
+        try:
+            topic_cfg = self.config.get("topic_generation", {}) or {}
+
+            # 准备内容（RSS + 联网信息）
+            prepared = self._prepare_content(rss_items, web_info or [])
+
+            if not prepared.text:
+                return TopicMessage(content=self._get_fallback_topic())
 
             # 获取prompt模板
-            prompt_template = self.config.get("topic_generation", {}).get(
-                "topic_prompt",
-                (
+            prompt_template = topic_cfg.get("topic_prompt")
+            if not prompt_template:
+                prompt_template = (
                     "你是 MaiBot（有点高冷、玩世不恭的混沌女孩）。\n"
                     "基于下列资讯生成一条能抓住注意力的中文话题钩子：\n"
                     "- 仅输出一句话，不要解释/前后缀/引号/标签/链接\n"
-                    "- 26~40 字，包含一个核心名词或趋势词\n"
+                    "- 60~80 字，包含一个核心名词或趋势词\n"
                     "- 语气克制、轻挑，避免冒犯与敏感内容\n\n"
                     "资讯：\n{rss_content}\n\n"
                     "输出："
                 )
-            )
 
             # 注入 persona（若模板未包含 {persona} 也可兼容）
             try:
-                prompt = prompt_template.format(rss_content=content, persona=persona or "")
+                prompt = prompt_template.format(rss_content=prepared.text, persona=persona or "")
             except KeyError:
-                prompt = prompt_template.format(rss_content=content)
+                prompt = prompt_template.format(rss_content=prepared.text)
 
             # 获取可用模型
             models = llm_api.get_available_models()
-            model_config = models.get("replyer")  # 使用主要回复模型生成话题
+            model_key = str(topic_cfg.get("llm_model") or "replyer").strip()
+            model_config = models.get(model_key)
+
+            if not model_config:
+                logger.warning("未找到配置的模型 %s，将回退至replyer", model_key)
+                model_config = models.get("replyer")
 
             if not model_config:
                 logger.warning("未找到'replyer'模型配置，使用备用话题")
-                return self._get_fallback_topic()
+                return TopicMessage(content=self._get_fallback_topic(), links=self._collect_links(prepared))
+
+            topic_max_tokens = topic_cfg.get("max_tokens", 150)
+            try:
+                topic_max_tokens = max(1, int(topic_max_tokens))
+            except (TypeError, ValueError):
+                topic_max_tokens = 150
 
             # 调用LLM生成话题
             success, response, _, _ = await llm_api.generate_with_model(
@@ -740,22 +808,55 @@ class TopicGenerator:
                 model_config=model_config,
                 request_type="topic.generate",
                 temperature=0.9,
-                max_tokens=50
+                max_tokens=topic_max_tokens,
             )
 
             if success and response and response.strip():
-                return response.strip()
+                return TopicMessage(
+                    content=response.strip(),
+                    links=self._collect_links(prepared)
+                )
             else:
                 logger.warning(f"LLM生成话题失败或为空，使用备用话题")
-                return self._get_fallback_topic()
+                return TopicMessage(
+                    content=self._get_fallback_topic(),
+                    links=self._collect_links(prepared)
+                )
 
         except Exception as e:
             logger.error(f"生成话题失败: {e}")
-            return self._get_fallback_topic()
-    
-    def _prepare_content(self, rss_items: List[Dict[str, Any]], web_info: List[Dict[str, Any]]) -> str:
+            return TopicMessage(content=self._get_fallback_topic())
+
+    def _collect_links(self, prepared: PreparedContent) -> List[str]:
+        """从参与生成的话题素材中提取链接"""
+        links: List[str] = []
+        max_links = self._items_per_publish()
+
+        def add_link(value: Optional[str]):
+            if value:
+                normalized = value.strip()
+                if normalized and normalized not in links:
+                    links.append(normalized)
+
+        for item in prepared.rss_items:
+            add_link(item.get("link") or item.get("url"))
+
+        for item in prepared.web_items:
+            add_link(item.get("link") or item.get("url"))
+            # 如果描述中包含 http 链接，尝试提取首个链接
+            description = item.get("description", "")
+            if isinstance(description, str):
+                match = re.search(r"https?://\S+", description)
+                if match:
+                    add_link(match.group(0).rstrip(".,)"))
+
+        return links[:max_links]
+
+    def _prepare_content(self, rss_items: List[Dict[str, Any]], web_info: List[Dict[str, Any]]) -> PreparedContent:
         """准备内容用于生成话题（RSS + 联网信息），支持合并策略与跨来源去重"""
         content_parts: List[str] = []
+        selected_rss: List[Dict[str, Any]] = []
+        selected_web: List[Dict[str, Any]] = []
 
         # 合并策略：merge / prefer_rss / prefer_web
         combine_strategy = (
@@ -764,6 +865,7 @@ class TopicGenerator:
         if not isinstance(combine_strategy, str):
             combine_strategy = "merge"
         combine_strategy = combine_strategy.lower()
+        items_limit = self._items_per_publish()
 
         def norm_title(t: str) -> str:
             t = (t or "").strip().lower()
@@ -775,11 +877,11 @@ class TopicGenerator:
 
         # 处理RSS内容
         if rss_items and combine_strategy in ("merge", "prefer_rss"):
-            selected_rss = random.sample(rss_items, min(2, len(rss_items)))
+            selected_rss = random.sample(rss_items, min(items_limit, len(rss_items)))
             content_parts.append("RSS资讯:")
             for item in selected_rss:
                 title = item.get("title", "")
-                description = item.get("description", "")[:150]
+                description = self._trim_description(item.get("description", ""))
                 key = norm_title(title)
                 if title and key not in seen:
                     content_parts.append(f"- {title}")
@@ -790,11 +892,11 @@ class TopicGenerator:
 
         # 处理联网信息
         if web_info and combine_strategy in ("merge", "prefer_web"):
-            selected_web = random.sample(web_info, min(2, len(web_info)))
+            selected_web = random.sample(web_info, min(items_limit, len(web_info)))
             content_parts.append("联网热点:")
             for item in selected_web:
                 title = item.get("title", "")
-                description = item.get("description", "")[:150]
+                description = self._trim_description(item.get("description", ""))
                 key = norm_title(title)
                 if title and key not in seen:
                     content_parts.append(f"- {title}")
@@ -803,11 +905,17 @@ class TopicGenerator:
                     seen.add(key)
             content_parts.append("")
 
-        return "\n".join(content_parts) if content_parts else ""
+        content_text = "\n".join(content_parts).strip() if content_parts else ""
+        return PreparedContent(
+            text=content_text,
+            rss_items=selected_rss,
+            web_items=selected_web
+        )
 
     def _prepare_rss_content(self, rss_items: List[Dict[str, Any]]) -> str:
         """准备RSS内容用于生成话题（保持向后兼容）"""
-        return self._prepare_content(rss_items, [])
+        prepared = self._prepare_content(rss_items, [])
+        return prepared.text
     
     def _get_fallback_topic(self) -> str:
         """获取备用话题"""
@@ -1035,6 +1143,7 @@ class StartTopicAction(BaseAction):
         try:
             topic_content = self.action_data.get("topic_content", "")
             reason = self.action_data.get("reason", "发起话题")
+            topic_message: Optional[TopicMessage] = None
 
             if not topic_content:
                 # 如果没有提供话题内容，生成一个
@@ -1042,14 +1151,16 @@ class StartTopicAction(BaseAction):
                 plugin_instance = plugin_manager.get_plugin_instance("topic_finder_plugin")
 
                 if plugin_instance:
-                    topic_content = await plugin_instance._generate_topic_content()
+                    topic_message = await plugin_instance._generate_topic_content()
+                    topic_content = topic_message.formatted()
                 else:
                     topic_content = "大家好，来聊聊天吧！ 😊"
 
             # 发送话题
             await self.send_text(topic_content)
 
-            logger.info(f"发起话题成功: {reason} - {topic_content[:50]}...")
+            log_preview = topic_message.content if topic_message else topic_content
+            logger.info(f"发起话题成功: {reason} - {log_preview[:50]}...")
             return True, f"发起了话题: {reason}"
 
         except Exception as e:
@@ -1077,9 +1188,10 @@ class TopicTestCommand(BaseCommand):
                 return False, "插件实例获取失败", False
 
             # 生成测试话题
-            topic_content = await plugin_instance._generate_topic_content()
+            topic_message = await plugin_instance._generate_topic_content()
+            formatted_topic = topic_message.formatted()
 
-            response = f"🎯 测试生成的话题：\n\n{topic_content}"
+            response = f"🎯 测试生成的话题：\n\n{formatted_topic}"
             await self.send_text(response)
 
             return True, "话题测试完成", False
@@ -1184,14 +1296,14 @@ class TopicDebugCommand(BaseCommand):
             await self.send_text("🔄 正在生成话题...")
 
             # 生成话题内容
-            topic_content = await plugin_instance._generate_topic_content()
+            topic_message = await plugin_instance._generate_topic_content()
 
-            if not topic_content:
+            if not topic_message.content:
                 await self.send_text("❌ 话题生成失败")
                 return False, "话题生成失败", False
 
             # 发送话题
-            await self.send_text(f"🎯 调试生成的话题：\n\n{topic_content}")
+            await self.send_text(f"🎯 调试生成的话题：\n\n{topic_message.formatted()}")
 
             # 记录调试发送时间
             current_time = time.time()
@@ -1204,7 +1316,7 @@ class TopicDebugCommand(BaseCommand):
 
             plugin_instance.last_topic_time[chat_id] = current_time
 
-            logger.info(f"调试话题发送成功: {chat_id} - {topic_content[:50]}...")
+            logger.info(f"调试话题发送成功: {chat_id} - {topic_message.content[:50]}...")
 
             return True, "调试话题发送完成", False
 
@@ -1404,11 +1516,15 @@ class TopicFinderPlugin(BasePlugin):
             "update_interval_minutes": ConfigField(int, default=30, description="RSS更新间隔（分钟）"),
             "cache_hours": ConfigField(int, default=6, description="RSS内容缓存时间（小时）"),
             "max_items_per_source": ConfigField(int, default=10, description="每次获取的最大条目数"),
+            "items_per_publish": ConfigField(int, default=2, description="单次推送附带的最大链接条目"),
+            "summary_length_chinese": ConfigField(int, default=120, description="资讯摘要截断长度（按字符计）"),
         },
         "topic_generation": {
             "topic_prompt": ConfigField(str, default="", description="话题生成的prompt模板"),
             "fallback_topics": ConfigField(list, default=[], description="备用话题列表"),
             "combine_strategy": ConfigField(str, default="merge", description="内容合并策略：merge/prefer_rss/prefer_web"),
+            "llm_model": ConfigField(str, default="replyer", description="用于生成话题的模型键，参考 model_task_config 下的定义"),
+            "max_tokens": ConfigField(int, default=150, description="话题生成调用的最大token数"),
         },
         "filtering": {
             "target_groups": ConfigField(list, default=[], description="目标群聊列表"),
@@ -1567,18 +1683,26 @@ class TopicFinderPlugin(BasePlugin):
                     return
 
             # 生成话题内容
-            topic_content = await self._generate_topic_content()
+            topic_message = await self._generate_topic_content()
 
             # 近N小时去重：如重复，重试一次，否则使用备用话题
-            if await self._is_recent_duplicate(chat_id, topic_content):
+            if await self._is_recent_duplicate(chat_id, topic_message.content):
                 logger.info(f"检测到与近时段内话题重复，进行一次重试: {chat_id}")
-                retry = await self._generate_topic_content()
-                if retry and not await self._is_recent_duplicate(chat_id, retry):
-                    topic_content = retry
+                retry_message = await self._generate_topic_content()
+                if retry_message.content and not await self._is_recent_duplicate(chat_id, retry_message.content):
+                    topic_message = retry_message
                 else:
-                    topic_content = self.topic_generator._get_fallback_topic()
+                    fallback_links: List[str] = []
+                    if topic_message.links:
+                        fallback_links = topic_message.links
+                    elif retry_message.links:
+                        fallback_links = retry_message.links
+                    topic_message = TopicMessage(
+                        content=self.topic_generator._get_fallback_topic(),
+                        links=fallback_links
+                    )
 
-            if not topic_content:
+            if not topic_message.content:
                 logger.warning(f"无法生成话题内容，跳过群聊 {chat_id}")
                 return
 
@@ -1595,7 +1719,7 @@ class TopicFinderPlugin(BasePlugin):
                 stream_id = stream_obj.stream_id
 
             await send_api.text_to_stream(
-                text=topic_content,
+                text=topic_message.formatted(),
                 stream_id=stream_id,
                 typing=False,
                 storage_message=True,
@@ -1603,18 +1727,18 @@ class TopicFinderPlugin(BasePlugin):
 
             # 记录发送时间
             self.last_topic_time[chat_id] = current_time
-            await self._record_recent_topic(chat_id, topic_content)
+            await self._record_recent_topic(chat_id, topic_message.content)
 
-            logger.info(f"话题发送成功 - {reason}: {chat_id} - {topic_content[:50]}...")
+            logger.info(f"话题发送成功 - {reason}: {chat_id} - {topic_message.content[:50]}...")
 
         except Exception as e:
             logger.error(f"发送话题到群聊失败: {chat_id} - {e}")
 
-    async def _generate_topic_content(self) -> str:
+    async def _generate_topic_content(self) -> TopicMessage:
         """生成话题内容"""
         try:
             if not self.topic_generator:
-                return "不说话是吧"
+                return TopicMessage(content="不说话是吧")
 
             rss_items: List[Dict[str, Any]] = []
             web_info: List[Dict[str, Any]] = []
@@ -1625,7 +1749,7 @@ class TopicFinderPlugin(BasePlugin):
             # 若两个来源都未启用，直接返回备用话题
             if not use_rss and not use_web:
                 logger.info("RSS 与 联网大模型均未启用，使用备用话题")
-                return self.topic_generator._get_fallback_topic()
+                return TopicMessage(content=self.topic_generator._get_fallback_topic())
 
             async def get_rss_items() -> List[Dict[str, Any]]:
                 if not use_rss:
@@ -1671,13 +1795,53 @@ class TopicFinderPlugin(BasePlugin):
 
             # 生成话题（依据启用的来源合并内容），注入主程序人设
             persona = await self._get_personality()
-            topic_content = await self.topic_generator.generate_topic(rss_items, web_info, persona=persona)
+            topic_message = await self.topic_generator.generate_topic(rss_items, web_info, persona=persona)
 
-            return topic_content
+            if not topic_message.content:
+                topic_message = TopicMessage(
+                    content=self.topic_generator._get_fallback_topic(),
+                    links=topic_message.links
+                )
+
+            if not topic_message.links:
+                fallback_links = self._fallback_links_from_sources(rss_items, web_info)
+                if fallback_links:
+                    topic_message.links.extend(fallback_links)
+
+            return topic_message
 
         except Exception as e:
             logger.error(f"生成话题内容失败: {e}")
-            return "不说话是吧"
+            return TopicMessage(content="不说话是吧")
+
+    def _fallback_links_from_sources(self, rss_items: List[Dict[str, Any]], web_info: List[Dict[str, Any]]) -> List[str]:
+        """当生成结果缺少链接时，从原始数据中补充可用链接"""
+        links: List[str] = []
+
+        def add(value: Optional[str]):
+            if value:
+                cleaned = value.strip()
+                if cleaned and cleaned not in links:
+                    links.append(cleaned)
+
+        for item in rss_items:
+            add(item.get("link") or item.get("url"))
+
+        for item in web_info:
+            add(item.get("link") or item.get("url"))
+            description = item.get("description", "")
+            if isinstance(description, str):
+                match = re.search(r"https?://\S+", description)
+                if match:
+                    add(match.group(0).rstrip(".,)"))
+
+        limit = 3
+        if hasattr(self, "topic_generator") and self.topic_generator:
+            try:
+                limit = self.topic_generator._items_per_publish()
+            except Exception:
+                limit = 3
+        return links[:limit]
 
     async def _get_personality(self) -> str:
         """从主程序 bot_config.toml 读取 personality 文本，失败则返回空字符串并不影响生成"""

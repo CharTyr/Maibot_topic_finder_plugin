@@ -1,0 +1,80 @@
+# 麦麦找话题插件配置模板
+
+[plugin]
+enabled = true
+config_version = "1.0.1"
+
+[schedule]
+enable_daily_schedule = true
+daily_times = ["09:00", "14:00", "20:00"]
+min_interval_hours = 2
+
+[silence_detection]
+enable_silence_detection = true
+silence_threshold_minutes = 60
+check_interval_minutes = 10
+active_hours_start = 8
+active_hours_end = 23
+
+[rss]
+enable_rss = true
+sources = [
+  "https://www.ithome.com/rss/"
+]
+update_interval_minutes = 30
+cache_hours = 6
+max_items_per_source = 10
+items_per_publish = 1
+summary_length_chinese = 120
+
+[web_llm]
+enable_web_llm = true
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "your-api-key"
+model_name = "qwen3-next-80b-a3b-instruct"
+temperature = 0.8
+max_tokens = 500
+timeout_seconds = 30
+web_info_prompt = ""
+web_info_update_interval = 20
+web_info_cache_hours = 2
+
+[topic_generation]
+combine_strategy = "merge"
+llm_model = "replyer"
+max_tokens = 150
+topic_prompt = """
+你是 MaiBot（有点高冷、玩世不恭的混沌女孩）。
+基于下列资讯生成一条能抓住注意力的中文话题钩子：
+- 仅输出一句话，不要解释/前后缀/引号/标签/链接
+- 26~40 字，包含一个核心名词或趋势词
+- 语气克制、轻挑，避免冒犯与敏感内容
+
+资讯：
+{rss_content}
+
+输出：
+"""
+fallback_topics = [
+  "最近有什么新梗",
+  "今天谁又被工作支配了？"
+]
+
+[filtering]
+target_groups = []
+exclude_groups = []
+group_only = true
+
+[advanced]
+enable_smart_timing = true
+max_retry_attempts = 3
+debug_mode = false
+recent_topics_window_hours = 48
+recent_topics_max_items = 50
+
+# [group_overrides]
+# 示例：
+# [group_overrides."123456"]
+# active_hours_start = 9
+# active_hours_end = 22
+# silence_threshold_minutes = 45
